@@ -9,6 +9,18 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
+from .alignment import (
+    AlignmentStatus,
+    PageAlignmentDiagnostics,
+    PageAlignmentOptions,
+    PageAlignmentResult,
+    ProjectiveTransform2D,
+    estimate_page_alignment,
+    transform_points,
+    warp_evidence,
+    warp_image,
+    warp_mask,
+)
 from .components import components, isolate_component
 from .detect import (
     detect_regions,
@@ -66,6 +78,7 @@ except ImportError:
         __version__ = "0+unknown"
 
 __all__ = [
+    "AlignmentStatus",
     "AnchorSplitEvidence",
     "BBox",
     "CleanupConfig",
@@ -91,6 +104,10 @@ __all__ = [
     "PagePartitionHypothesis",
     "PartitionBoundary",
     "PartitionConfig",
+    "PageAlignmentDiagnostics",
+    "PageAlignmentOptions",
+    "PageAlignmentResult",
+    "ProjectiveTransform2D",
     "Region",
     "RegionFrame",
     "RegionHypothesis",
@@ -108,9 +125,14 @@ __all__ = [
     "detect_spaced_regions",
     "detect_spaced_region_hypotheses",
     "detect_rows",
+    "estimate_page_alignment",
     "foreground_pyramid",
     "foreground_evidence",
     "foreground_mask",
     "isolate_component",
     "tighten_bbox",
+    "transform_points",
+    "warp_evidence",
+    "warp_image",
+    "warp_mask",
 ]
