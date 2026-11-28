@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import ceil, isfinite
-from typing import Literal
+from pathlib import Path
+from typing import Literal, TypeAlias
 
 import numpy as np
 from PIL import Image
 
+from ._image import NormalizedImage
 from .mask import foreground_mask
 from .models import ForegroundEvidence
+
+_AlignmentInput: TypeAlias = (
+    str | Path | Image.Image | np.ndarray | NormalizedImage | ForegroundEvidence
+)
 
 PerspectiveMode = Literal["off", "provided-quad", "auto-if-reliable"]
 AlignmentStatus = Literal[
@@ -578,7 +584,7 @@ def _estimate_rotation(
     return best_angle, confidence, work_units, ()
 
 
-def _alignment_input_mask(image_or_mask: object) -> np.ndarray:
+def _alignment_input_mask(image_or_mask: _AlignmentInput) -> np.ndarray:
     if isinstance(image_or_mask, ForegroundEvidence):
         mask = image_or_mask.mask
     else:
@@ -715,7 +721,7 @@ def _provided_quad_result(
 
 
 def estimate_page_alignment(
-    image_or_mask: object,
+    image_or_mask: _AlignmentInput,
     *,
     options: PageAlignmentOptions | None = None,
     page_quad: tuple[tuple[float, float], ...] | np.ndarray | None = None,
@@ -734,7 +740,7 @@ def estimate_page_alignment(
         raise ValueError("page_quad requires perspective_mode='provided-quad'")
 
     if selected_options.perspective_mode == "auto-if-reliable":
-        perspective_warning = (
+        perspective_warning: tuple[str, ...] = (
             "Automatic perspective detection is unavailable; using rotation-only alignment.",
         )
     else:
