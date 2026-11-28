@@ -28,7 +28,9 @@ jobs:
         run: python docs/generate_visual_examples.py --check
       - name: Build strict Sphinx documentation
         run: python -m sphinx -b html -n -W --keep-going docs docs/_build/html
-      - run: python -m mypy rasterregions
+      - name: Run mypy
+        if: matrix.python-version == '3.13'
+        run: python -m mypy rasterregions
       - name: Build and inspect wheel and sdist
         run: |
           rm -rf dist
