@@ -1,0 +1,18 @@
+rows:
+- sha: 56e7c240ba6ee1de3d85485140c25a4be93484aa
+  inspected: true
+  inspected_paths:
+  - docs/page-alignment.md
+  - rasterregions/__init__.py
+  - rasterregions/alignment.py
+  - tests/test_alignment_evidence.py
+  - tests/test_alignment_perspective.py
+  - tests/test_alignment_rotation.py
+  - tests/test_alignment_transform.py
+  observed_behavior: "Added explicit page transforms using bounded row-based rotation estimation or a caller-provided page quadrilateral, plus image, mask, and evidence warping with reversible coordinate mapping."
+  public_impact: public
+  decision: accepted
+  target_entry_key: null
+  target_entry_id: null
+  notes: ''
+  stale: false

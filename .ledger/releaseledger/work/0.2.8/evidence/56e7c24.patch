@@ -1,0 +1,1415 @@
+ docs/page-alignment.md              |  74 ++++
+ rasterregions/__init__.py           |  22 +
+ rasterregions/alignment.py          | 824 ++++++++++++++++++++++++++++++++++++
+ tests/test_alignment_evidence.py    |  72 ++++
+ tests/test_alignment_perspective.py | 111 +++++
+ tests/test_alignment_rotation.py    | 119 ++++++
+ tests/test_alignment_transform.py   | 113 +++++
+ 7 files changed, 1335 insertions(+)
+
+diff --git a/docs/page-alignment.md b/docs/page-alignment.md
+new file mode 100644
+index 0000000..dcc8fdf
+--- /dev/null
++++ b/docs/page-alignment.md
+@@ -0,0 +1,74 @@
++# Page alignment
++
++RasterRegions keeps page alignment separate from foreground extraction and region detection. Estimate one transform for a page or other explicitly chosen input scope, warp the evidence you need, then call the existing segmentation API on the rectified image. Existing functions such as `foreground_mask`, `detect_rows`, `detect_regions`, and `detect_spaced_regions` never align their input implicitly.
++
++## Rotation-only workflow
++
++```python
++from rasterregions import (
++    PageAlignmentOptions,
++    detect_regions,
++    estimate_page_alignment,
++    foreground_evidence,
++    warp_evidence,
++    warp_image,
++)
++
++source = ...  # Pillow image or NumPy raster
++options = PageAlignmentOptions(
++    estimate_rotation=True,
++    max_abs_rotation_deg=12.0,
++    rotation_coarse_step_deg=1.0,
++    rotation_refine_step_deg=0.1,
++)
++alignment = estimate_page_alignment(source, options=options)
++rectified_image = warp_image(source, alignment)
++rectified_evidence = warp_evidence(foreground_evidence(source), alignment)
++regions = detect_regions(rectified_image)
++```
++
++The estimator accepts a boolean 2D mask, `ForegroundEvidence`, or an image source accepted by `foreground_mask`. Image inputs use the package's existing foreground-mask selection. It searches one global bounded rotation using generic foreground row concentration. It does not inspect letters or rotate individual regions.
++
++The default search is limited to ±12 degrees. `max_rotation_trials` bounds candidate angles, `max_rotation_samples` bounds sampled foreground pixels per score, and `max_output_pixels` bounds allocated rectified rasters. Rotation estimation rejects candidate settings whose coarse and refinement grids exceed the trial limit. Raster sampling processes bounded chunks.
++
++When foreground rows do not provide enough evidence, the result has status `insufficient-evidence`, an identity transform, and warnings. The estimator does not return the arbitrary best angle for a blank input or a single compact blob. Otherwise, status is `identity` or `rotation`. `rotation_deg` is the correction applied to source coordinates, `rotation_confidence` is the separated-best-score margin, and `work_units` counts sampled point evaluations across candidate angles.
++
++## Provided page quadrilateral
++
++For a reliable, externally supplied page boundary, pass four source-image pixel coordinates in clockwise order, starting at the top-left corner: top-left, top-right, bottom-right, bottom-left.
++
++```python
++options = PageAlignmentOptions(
++    estimate_rotation=False,
++    perspective_mode="provided-quad",
++)
++alignment = estimate_page_alignment(
++    source,
++    options=options,
++    page_quad=((x_tl, y_tl), (x_tr, y_tr), (x_br, y_br), (x_bl, y_bl)),
++)
++rectified_image = warp_image(source, alignment)
++```
++
++The quadrilateral must be finite, inside the source raster, non-degenerate, convex, and clockwise. Its corners map to the corners of a rectangular output whose dimensions are derived from the longer opposing edges. Invalid geometry and output sizes over `max_output_pixels` raise `ValueError`. The result has status `projective`, records the supplied source quad, and reports perspective confidence as 1.0 because the geometry was explicitly provided, not automatically inferred.
++
++`perspective_mode="auto-if-reliable"` currently has no built-in page-border detector. It reports that automatic detection is unavailable and falls back to rotation-only alignment. It never invents a homography from slanted text rows. Automatic perspective success requires a future reliable, bounded detector or a caller-supplied quadrilateral.
++
++## Coordinates and raster sampling
++
++`ProjectiveTransform2D` stores both `source_to_rectified` and `rectified_to_source` 3×3 homographies. Coordinates are `(x, y)` pixel-center coordinates. Map points in either direction with:
++
++```python
++from rasterregions import transform_points
++
++rectified_points = transform_points(source_points, alignment.transform)
++source_points_again = transform_points(
++    rectified_points, alignment.transform, inverse=True
++)
++```
++
++Both matrices are finite, nonsingular, read-only, and checked as inverse mappings. Point transforms reject near-zero projective denominators and non-finite results. Rectified region boxes remain axis-aligned in the rectified frame; map their coordinates back through `alignment.transform` when source-image provenance is needed.
++
++`warp_image` uses inverse mapping and bilinear interpolation by default. Its default fill is white (`255`); pass `fill` to select another background. `warp_mask` uses nearest-neighbor sampling and false fill, so a mask is never reconstructed from a separately warped display image. `warp_evidence` bilinearly warps the continuous signed decision field, nearest-warps the boolean mask, preserves confidence/method/warnings/threshold, and keeps the evidence invariant `mask == decision_field >= 0`. At pixels where interpolation and nearest-neighbor classification disagree, the decision field's sign is adjusted only to the smallest representable float on the required side of zero.
++
++All warp functions use the same `PageAlignmentResult` and output dimensions. Image and evidence transforms are independently testable, and the result preserves the mapping needed to report source coordinates later. Existing segmentation results are otherwise unchanged.
+diff --git a/rasterregions/__init__.py b/rasterregions/__init__.py
+index 579c580..6b0aa6f 100644
+--- a/rasterregions/__init__.py
++++ b/rasterregions/__init__.py
+@@ -9,6 +9,18 @@ from __future__ import annotations
+
+ from importlib.metadata import PackageNotFoundError, version
+
++from .alignment import (
++    AlignmentStatus,
++    PageAlignmentDiagnostics,
++    PageAlignmentOptions,
++    PageAlignmentResult,
++    ProjectiveTransform2D,
++    estimate_page_alignment,
++    transform_points,
++    warp_evidence,
++    warp_image,
++    warp_mask,
++)
+ from .components import components, isolate_component
+ from .detect import (
+     detect_regions,
+@@ -66,6 +78,7 @@ except ImportError:
+         __version__ = "0+unknown"
+
+ __all__ = [
++    "AlignmentStatus",
+     "AnchorSplitEvidence",
+     "BBox",
+     "CleanupConfig",
+@@ -91,6 +104,10 @@ __all__ = [
+     "PagePartitionHypothesis",
+     "PartitionBoundary",
+     "PartitionConfig",
++    "PageAlignmentDiagnostics",
++    "PageAlignmentOptions",
++    "PageAlignmentResult",
++    "ProjectiveTransform2D",
+     "Region",
+     "RegionFrame",
+     "RegionHypothesis",
+@@ -108,9 +125,14 @@ __all__ = [
+     "detect_spaced_regions",
+     "detect_spaced_region_hypotheses",
+     "detect_rows",
++    "estimate_page_alignment",
+     "foreground_pyramid",
+     "foreground_evidence",
+     "foreground_mask",
+     "isolate_component",
+     "tighten_bbox",
++    "transform_points",
++    "warp_evidence",
++    "warp_image",
++    "warp_mask",
+ ]
+diff --git a/rasterregions/alignment.py b/rasterregions/alignment.py
+new file mode 100644
+index 0000000..bf1e235
+--- /dev/null
++++ b/rasterregions/alignment.py
+@@ -0,0 +1,824 @@
++"""Explicit, reversible page/image alignment and raster rectification."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from math import ceil, isfinite
++from typing import Literal
++
++import numpy as np
++from PIL import Image
++
++from .mask import foreground_mask
++from .models import ForegroundEvidence
++
++PerspectiveMode = Literal["off", "provided-quad", "auto-if-reliable"]
++AlignmentStatus = Literal[
++    "identity",
++    "rotation",
++    "projective",
++    "insufficient-evidence",
++    "rejected",
++]
++PerspectiveSource = Literal["none", "provided", "auto"]
++
++_DEFAULT_MAX_OUTPUT_PIXELS = 40_000_000
++_MATRIX_TOLERANCE = 1e-12
++_WARP_CHUNK_PIXELS = 262_144
++
++
++def _canonical_matrix(matrix: np.ndarray, name: str) -> np.ndarray:
++    values = np.asarray(matrix, dtype=np.float64)
++    if values.shape != (3, 3) or not np.isfinite(values).all():
++        raise ValueError(f"{name} must be a finite 3x3 matrix")
++    scale = float(np.max(np.abs(values)))
++    if scale == 0.0:
++        raise ValueError(f"{name} must be nonsingular")
++    normalized = values / scale
++    singular_values = np.linalg.svd(normalized, compute_uv=False)
++    if singular_values[-1] <= singular_values[0] * _MATRIX_TOLERANCE:
++        raise ValueError(f"{name} must be nonsingular")
++    first_nonzero = normalized.flat[np.flatnonzero(normalized)[0]]
++    if first_nonzero < 0.0:
++        normalized = -normalized
++    return normalized
++
++
++def _inverse_matrix(matrix: np.ndarray) -> np.ndarray:
++    return _canonical_matrix(np.linalg.inv(matrix), "rectified_to_source")
++
++
++def _positive_integer(value: int, name: str) -> int:
++    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
++        raise ValueError(f"{name} must be a positive integer")
++    if value <= 0:
++        raise ValueError(f"{name} must be a positive integer")
++    return int(value)
++
++
++def _output_size(value: tuple[int, int], max_output_pixels: int) -> tuple[int, int]:
++    try:
++        dimensions = tuple(value)
++    except TypeError as exc:
++        raise ValueError("output_size must be a (width, height) pair") from exc
++    if len(dimensions) != 2:
++        raise ValueError("output_size must be a (width, height) pair")
++    width = _positive_integer(dimensions[0], "output width")
++    height = _positive_integer(dimensions[1], "output height")
++    if width * height > max_output_pixels:
++        raise ValueError("output_size exceeds max_output_pixels")
++    return width, height
++
++
++def _check_inverse_pair(source_to_rectified: np.ndarray, rectified_to_source: np.ndarray) -> None:
++    product = rectified_to_source @ source_to_rectified
++    product /= float(np.max(np.abs(product)))
++    scalar = float(np.trace(product) / 3.0)
++    if abs(scalar) <= _MATRIX_TOLERANCE or not np.allclose(
++        product, np.eye(3, dtype=np.float64) * scalar, rtol=1e-8, atol=1e-8
++    ):
++        raise ValueError("transform matrices must be inverses of one another")
++
++
++def _apply_homography(
++    points: np.ndarray, matrix: np.ndarray, *, reject_infinite: bool = True
++) -> np.ndarray:
++    coordinates = np.asarray(points, dtype=np.float64)
++    if coordinates.ndim == 0 or coordinates.shape[-1] != 2:
++        raise ValueError("points must have a final dimension of size two")
++    if not np.isfinite(coordinates).all():
++        raise ValueError("points must be finite")
++    flat = coordinates.reshape(-1, 2)
++    homogeneous = np.column_stack((flat, np.ones(flat.shape[0], dtype=np.float64)))
++    mapped = homogeneous @ matrix.T
++    denominator = mapped[:, 2]
++    invalid = ~np.isfinite(mapped).all(axis=1) | (np.abs(denominator) <= _MATRIX_TOLERANCE)
++    if reject_infinite and np.any(invalid):
++        raise ValueError("transform denominator is zero or too close to zero for these points")
++    result = np.full((flat.shape[0], 2), np.nan, dtype=np.float64)
++    valid = ~invalid
++    result[valid] = mapped[valid, :2] / denominator[valid, None]
++    if reject_infinite and not np.isfinite(result).all():
++        raise ValueError("transformed points must be finite")
++    return result.reshape(coordinates.shape)
++
++
++@dataclass(frozen=True)
++class ProjectiveTransform2D:
++    """An invertible homography between source and rectified pixel coordinates."""
++
++    source_to_rectified: np.ndarray = field(repr=False, compare=False)
++    rectified_to_source: np.ndarray = field(repr=False, compare=False)
++
++    def __post_init__(self) -> None:
++        forward = _canonical_matrix(self.source_to_rectified, "source_to_rectified")
++        inverse = _canonical_matrix(self.rectified_to_source, "rectified_to_source")
++        _check_inverse_pair(forward, inverse)
++        forward.setflags(write=False)
++        inverse.setflags(write=False)
++        object.__setattr__(self, "source_to_rectified", forward)
++        object.__setattr__(self, "rectified_to_source", inverse)
++
++
++@dataclass(frozen=True)
++class PageAlignmentOptions:
++    """Explicit search, perspective, confidence, and allocation limits."""
++
++    estimate_rotation: bool = True
++    max_abs_rotation_deg: float = 12.0
++    rotation_coarse_step_deg: float = 1.0
++    rotation_refine_step_deg: float = 0.1
++    perspective_mode: PerspectiveMode = "off"
++    max_output_pixels: int = _DEFAULT_MAX_OUTPUT_PIXELS
++    minimum_confidence: float = 0.05
++    max_rotation_trials: int = 256
++    max_rotation_samples: int = 250_000
++
++    def __post_init__(self) -> None:
++        if not isinstance(self.estimate_rotation, bool):
++            raise ValueError("estimate_rotation must be a bool")
++        for name in (
++            "max_abs_rotation_deg",
++            "rotation_coarse_step_deg",
++            "rotation_refine_step_deg",
++        ):
++            value = getattr(self, name)
++            if isinstance(value, bool) or not isfinite(value) or value <= 0.0:
++                raise ValueError(f"{name} must be finite and positive")
++        if self.rotation_refine_step_deg > self.rotation_coarse_step_deg:
++            raise ValueError("rotation_refine_step_deg must not exceed rotation_coarse_step_deg")
++        if self.perspective_mode not in {"off", "provided-quad", "auto-if-reliable"}:
++            raise ValueError("unsupported perspective_mode")
++        if (
++            isinstance(self.minimum_confidence, bool)
++            or not isfinite(self.minimum_confidence)
++            or not 0.0 <= self.minimum_confidence <= 1.0
++        ):
++            raise ValueError("minimum_confidence must be finite and between zero and one")
++        _positive_integer(self.max_output_pixels, "max_output_pixels")
++        _positive_integer(self.max_rotation_trials, "max_rotation_trials")
++        _positive_integer(self.max_rotation_samples, "max_rotation_samples")
++        coarse_span = 2.0 * self.max_abs_rotation_deg / self.rotation_coarse_step_deg
++        refine_span = 2.0 * self.rotation_coarse_step_deg / self.rotation_refine_step_deg
++        if (
++            not isfinite(coarse_span)
++            or not isfinite(refine_span)
++            or ceil(coarse_span) + ceil(refine_span) + 4 > self.max_rotation_trials
++        ):
++            raise ValueError("rotation search exceeds max_rotation_trials")
++
++
++@dataclass(frozen=True)
++class PageAlignmentDiagnostics:
++    """Decision and bounded-work information for an alignment estimate."""
++
++    status: AlignmentStatus
++    rotation_deg: float
++    rotation_confidence: float
++    perspective_confidence: float | None = None
++    source_quad: tuple[tuple[float, float], ...] | None = None
++    warnings: tuple[str, ...] = ()
++    work_units: int = 0
++    perspective_mode: PerspectiveMode = "off"
++    perspective_source: PerspectiveSource = "none"
++
++    def __post_init__(self) -> None:
++        if self.status not in {
++            "identity",
++            "rotation",
++            "projective",
++            "insufficient-evidence",
++            "rejected",
++        }:
++            raise ValueError("unsupported alignment status")
++        if isinstance(self.rotation_deg, bool) or not isfinite(self.rotation_deg):
++            raise ValueError("rotation_deg must be finite")
++        if (
++            isinstance(self.rotation_confidence, bool)
++            or not isfinite(self.rotation_confidence)
++            or not 0.0 <= self.rotation_confidence <= 1.0
++        ):
++            raise ValueError("rotation_confidence must be between zero and one")
++        if self.perspective_confidence is not None and (
++            isinstance(self.perspective_confidence, bool)
++            or not isfinite(self.perspective_confidence)
++            or not 0.0 <= self.perspective_confidence <= 1.0
++        ):
++            raise ValueError("perspective_confidence must be between zero and one")
++        if (
++            isinstance(self.work_units, bool)
++            or not isinstance(self.work_units, int)
++            or self.work_units < 0
++        ):
++            raise ValueError("work_units must be a nonnegative integer")
++        if self.perspective_mode not in {"off", "provided-quad", "auto-if-reliable"}:
++            raise ValueError("unsupported perspective_mode")
++        if self.perspective_source not in {"none", "provided", "auto"}:
++            raise ValueError("unsupported perspective_source")
++        if self.source_quad is not None:
++            quad = tuple(tuple(float(value) for value in point) for point in self.source_quad)
++            if len(quad) != 4 or any(len(point) != 2 for point in quad):
++                raise ValueError("source_quad must contain four (x, y) points")
++            if not np.isfinite(np.asarray(quad, dtype=np.float64)).all():
++                raise ValueError("source_quad points must be finite")
++            object.__setattr__(self, "source_quad", quad)
++        object.__setattr__(self, "warnings", tuple(self.warnings))
++
++
++@dataclass(frozen=True)
++class PageAlignmentResult:
++    """A transform estimate and its (width, height) rectified output size."""
++
++    transform: ProjectiveTransform2D
++    output_size: tuple[int, int]
++    diagnostics: PageAlignmentDiagnostics
++    max_output_pixels: int = _DEFAULT_MAX_OUTPUT_PIXELS
++
++    def __post_init__(self) -> None:
++        max_pixels = _positive_integer(self.max_output_pixels, "max_output_pixels")
++        size = _output_size(self.output_size, max_pixels)
++        if not isinstance(self.transform, ProjectiveTransform2D):
++            raise ValueError("transform must be a ProjectiveTransform2D")
++        if not isinstance(self.diagnostics, PageAlignmentDiagnostics):
++            raise ValueError("diagnostics must be PageAlignmentDiagnostics")
++        object.__setattr__(self, "output_size", size)
++        object.__setattr__(self, "max_output_pixels", max_pixels)
++
++
++def transform_points(
++    points: np.ndarray | tuple[tuple[float, float], ...],
++    transform: ProjectiveTransform2D,
++    *,
++    inverse: bool = False,
++) -> np.ndarray:
++    """Map ``(..., 2)`` pixel coordinates between source and rectified frames."""
++
++    if not isinstance(transform, ProjectiveTransform2D):
++        raise ValueError("transform must be a ProjectiveTransform2D")
++    matrix = transform.rectified_to_source if inverse else transform.source_to_rectified
++    return _apply_homography(np.asarray(points), matrix)
++
++
++def _transform_for_matrix(matrix: np.ndarray) -> ProjectiveTransform2D:
++    forward = _canonical_matrix(matrix, "source_to_rectified")
++    return ProjectiveTransform2D(forward, _inverse_matrix(forward))
++
++
++def _fit_transform_to_bounds(
++    matrix: np.ndarray,
++    source_size: tuple[int, int],
++    max_output_pixels: int,
++) -> tuple[ProjectiveTransform2D, tuple[int, int]]:
++    width, height = source_size
++    edge_corners = np.array(
++        [(-0.5, -0.5), (width - 0.5, -0.5), (width - 0.5, height - 0.5), (-0.5, height - 0.5)],
++        dtype=np.float64,
++    )
++    normalized = _canonical_matrix(matrix, "source_to_rectified")
++    homogeneous = np.column_stack((edge_corners, np.ones(4, dtype=np.float64)))
++    projected = homogeneous @ normalized.T
++    denominators = projected[:, 2]
++    if np.any(np.abs(denominators) <= _MATRIX_TOLERANCE) or not (
++        np.all(denominators > 0.0) or np.all(denominators < 0.0)
++    ):
++        raise ValueError("transform denominator crosses zero over the source image bounds")
++    corners = projected[:, :2] / denominators[:, None]
++    if not np.isfinite(corners).all():
++        raise ValueError("transformed image bounds must be finite")
++    minimum = corners.min(axis=0)
++    maximum = corners.max(axis=0)
++    extent = maximum - minimum
++    output_width = max(1, int(ceil(float(extent[0]) - 1e-12)))
++    output_height = max(1, int(ceil(float(extent[1]) - 1e-12)))
++    size = _output_size((output_width, output_height), max_output_pixels)
++    translation = np.array(
++        [[1.0, 0.0, -0.5 - minimum[0]], [0.0, 1.0, -0.5 - minimum[1]], [0.0, 0.0, 1.0]],
++        dtype=np.float64,
++    )
++    transform = _transform_for_matrix(translation @ normalized)
++    return transform, size
++
++
++def _output_grid(
++    result: PageAlignmentResult, start: int, stop: int
++) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    width, _ = result.output_size
++    indices = np.arange(start, stop, dtype=np.int64)
++    coordinates = np.column_stack((indices % width, indices // width)).astype(np.float64)
++    source = _apply_homography(
++        coordinates, result.transform.rectified_to_source, reject_infinite=False
++    )
++    valid = np.isfinite(source).all(axis=1)
++    return source[:, 0], source[:, 1], valid
++
++
++def _sample_nearest(
++    source: np.ndarray,
++    x: np.ndarray,
++    y: np.ndarray,
++    valid: np.ndarray,
++    fill: float | tuple[float, ...],
++) -> np.ndarray:
++    height, width = source.shape[:2]
++    safe_x = np.where(valid, x, 0.0)
++    safe_y = np.where(valid, y, 0.0)
++    nearest_x = np.floor(safe_x + 0.5).astype(np.int64)
++    nearest_y = np.floor(safe_y + 0.5).astype(np.int64)
++    inside = (
++        valid & (nearest_x >= 0) & (nearest_x < width) & (nearest_y >= 0) & (nearest_y < height)
++    )
++    output_shape = (x.shape[0], *source.shape[2:])
++    fill_values = np.asarray(fill)
++    output = np.empty(output_shape, dtype=np.result_type(source.dtype, fill_values.dtype))
++    output[...] = fill
++    output[inside] = source[nearest_y[inside], nearest_x[inside]]
++    return output
++
++
++def _sample_bilinear(
++    source: np.ndarray,
++    x: np.ndarray,
++    y: np.ndarray,
++    valid: np.ndarray,
++    fill: float | tuple[float, ...],
++) -> np.ndarray:
++    height, width = source.shape[:2]
++    inside = valid & (x >= 0.0) & (x <= width - 1) & (y >= 0.0) & (y <= height - 1)
++    safe_x = np.clip(np.where(valid, x, 0.0), 0.0, width - 1)
++    safe_y = np.clip(np.where(valid, y, 0.0), 0.0, height - 1)
++    x0 = np.floor(safe_x).astype(np.int64)
++    y0 = np.floor(safe_y).astype(np.int64)
++    x1 = np.minimum(x0 + 1, width - 1)
++    y1 = np.minimum(y0 + 1, height - 1)
++    dx = safe_x - x0
++    dy = safe_y - y0
++    if source.ndim == 3:
++        dx = dx[..., None]
++        dy = dy[..., None]
++    values = (
++        source[y0, x0] * (1.0 - dx) * (1.0 - dy)
++        + source[y0, x1] * dx * (1.0 - dy)
++        + source[y1, x0] * (1.0 - dx) * dy
++        + source[y1, x1] * dx * dy
++    )
++    output = np.asarray(values, dtype=np.float64)
++    fill_values = np.asarray(fill, dtype=np.float64)
++    if source.ndim == 3 and fill_values.ndim == 1:
++        fill_values = fill_values.reshape((1, -1))
++    output[~inside] = fill_values
++    return output
++
++
++def _warp_array(
++    source: np.ndarray,
++    result: PageAlignmentResult,
++    *,
++    nearest: bool,
++    fill: float | tuple[float, ...],
++) -> np.ndarray:
++    pixels = np.asarray(source)
++    if pixels.ndim not in (2, 3) or pixels.shape[0] == 0 or pixels.shape[1] == 0:
++        raise ValueError("source raster must be a non-empty 2D or 3D array")
++    if pixels.ndim == 3 and pixels.shape[2] not in (1, 3, 4):
++        raise ValueError("source raster must have one, three, or four channels")
++    if pixels.dtype.kind not in "buif" or not np.isfinite(pixels).all():
++        raise ValueError("source raster values must be finite numeric values")
++    height, width = result.output_size[1], result.output_size[0]
++    pixel_count = width * height
++    channels = pixels.shape[2:]
++    if nearest:
++        output = np.empty(
++            (pixel_count, *channels),
++            dtype=np.result_type(pixels.dtype, np.asarray(fill).dtype),
++        )
++        sampler = _sample_nearest
++        sampling_source = pixels
++    else:
++        output = np.empty((pixel_count, *channels), dtype=np.float32)
++        sampler = _sample_bilinear
++        sampling_source = pixels.astype(np.float64, copy=False)
++    for start in range(0, pixel_count, _WARP_CHUNK_PIXELS):
++        stop = min(start + _WARP_CHUNK_PIXELS, pixel_count)
++        x, y, valid = _output_grid(result, start, stop)
++        output[start:stop] = sampler(sampling_source, x, y, valid, fill)
++    return output.reshape((height, width, *channels))
++
++
++def warp_image(
++    image: Image.Image | np.ndarray,
++    result: PageAlignmentResult,
++    *,
++    resample: Image.Resampling = Image.Resampling.BILINEAR,
++    fill: int | tuple[int, ...] = 255,
++) -> Image.Image:
++    """Warp an image through inverse mapping, using bilinear sampling by default."""
++
++    if not isinstance(result, PageAlignmentResult):
++        raise ValueError("result must be a PageAlignmentResult")
++    pixels = np.asarray(image)
++    if pixels.ndim == 3 and pixels.shape[2] == 1:
++        pixels = pixels[:, :, 0]
++    if resample == Image.Resampling.NEAREST:
++        warped = _warp_array(pixels, result, nearest=True, fill=fill)
++    elif resample == Image.Resampling.BILINEAR:
++        warped = _warp_array(pixels, result, nearest=False, fill=fill)
++    else:
++        raise ValueError("resample must be Image.Resampling.NEAREST or BILINEAR")
++    if np.issubdtype(pixels.dtype, np.integer) or pixels.dtype == np.bool_:
++        limits = np.iinfo(pixels.dtype) if pixels.dtype != np.bool_ else None
++        if limits is None:
++            warped = warped >= 0.5
++        else:
++            warped = np.clip(np.rint(warped), limits.min, limits.max).astype(pixels.dtype)
++    elif pixels.ndim == 2:
++        warped = warped.astype(np.float32)
++    else:
++        warped = np.clip(warped, 0.0, 255.0).astype(np.uint8)
++    return Image.fromarray(warped)
++
++
++def warp_mask(mask: np.ndarray, result: PageAlignmentResult) -> np.ndarray:
++    """Warp a boolean foreground mask using nearest-neighbor semantics."""
++
++    if not isinstance(result, PageAlignmentResult):
++        raise ValueError("result must be a PageAlignmentResult")
++    values = np.asarray(mask)
++    if values.ndim != 2:
++        raise ValueError("mask must be a two-dimensional array")
++    return _warp_array(values.astype(bool, copy=False), result, nearest=True, fill=False).astype(
++        bool
++    )
++
++
++def _rotation_sample(mask: np.ndarray, max_samples: int) -> tuple[np.ndarray, np.ndarray]:
++    height, width = mask.shape
++    sample_height = min(
++        height,
++        max_samples,
++        max(1, int(np.sqrt(max_samples * height / width))),
++    )
++    sample_width = min(width, max(1, max_samples // sample_height))
++    factor_y = max(1, int(ceil(height / sample_height)))
++    factor_x = max(1, int(ceil(width / sample_width)))
++    pad_height = (-height) % factor_y
++    pad_width = (-width) % factor_x
++    padded = np.pad(mask, ((0, pad_height), (0, pad_width)), constant_values=False)
++    reduced = padded.reshape(
++        padded.shape[0] // factor_y,
++        factor_y,
++        padded.shape[1] // factor_x,
++        factor_x,
++    ).any(axis=(1, 3))
++    ys, xs = np.nonzero(reduced)
++    source_x = np.minimum((xs + 0.5) * factor_x - 0.5, width - 1)
++    source_y = np.minimum((ys + 0.5) * factor_y - 0.5, height - 1)
++    return source_x.astype(np.float64), source_y.astype(np.float64)
++
++
++def _rotation_score(x: np.ndarray, y: np.ndarray, angle_deg: float) -> tuple[float, int]:
++    radians = np.deg2rad(angle_deg)
++    center_y = (float(y.min()) + float(y.max())) / 2.0
++    projected_y = np.sin(radians) * (x - (float(x.min()) + float(x.max())) / 2.0) + np.cos(
++        radians
++    ) * (y - center_y)
++    bins = np.floor(projected_y - projected_y.min() + 0.5).astype(np.int64)
++    projection = np.bincount(bins)
++    total = int(projection.sum())
++    score = float(np.dot(projection, projection) / (total * total))
++    return score, int(projection.size)
++
++
++def _rotation_row_bands(x: np.ndarray, y: np.ndarray, angle_deg: float) -> int:
++    radians = np.deg2rad(angle_deg)
++    projected_y = np.sin(radians) * (x - (float(x.min()) + float(x.max())) / 2.0) + np.cos(
++        radians
++    ) * (y - (float(y.min()) + float(y.max())) / 2.0)
++    bins = np.floor(projected_y - projected_y.min() + 0.5).astype(np.int64)
++    projection = np.bincount(bins).astype(np.float64)
++    smoothed = np.convolve(projection, np.ones(3) / 3.0, mode="same")
++    active = smoothed >= max(1.0, float(smoothed.max()) * 0.18)
++    transitions = np.diff(np.pad(active.astype(np.int8), (1, 1)))
++    return int(np.count_nonzero(transitions == 1))
++
++
++def _angle_candidates(start: float, stop: float, step: float) -> np.ndarray:
++    values = np.arange(start, stop + step * 1e-9, step, dtype=np.float64)
++    if values.size == 0 or not np.isclose(values[-1], stop, atol=step * 1e-8):
++        values = np.append(values, stop)
++    return values
++
++
++def _estimate_rotation(
++    mask: np.ndarray, options: PageAlignmentOptions
++) -> tuple[float, float, int, tuple[str, ...]]:
++    original_count = int(mask.sum())
++    if original_count < 12:
++        return 0.0, 0.0, 0, ("Insufficient foreground pixels for rotation estimation.",)
++    ys, xs = np.nonzero(mask)
++    if np.ptp(xs) < max(8, int(mask.shape[1] * 0.15)):
++        return 0.0, 0.0, 0, ("Insufficient horizontal extent for rotation estimation.",)
++
++    sample_x, sample_y = _rotation_sample(mask, options.max_rotation_samples)
++    coarse = _angle_candidates(
++        -options.max_abs_rotation_deg,
++        options.max_abs_rotation_deg,
++        options.rotation_coarse_step_deg,
++    )
++    if coarse.size > options.max_rotation_trials:
++        raise ValueError("rotation search exceeds max_rotation_trials")
++    coarse_scores = [_rotation_score(sample_x, sample_y, float(angle))[0] for angle in coarse]
++    score_by_angle = dict(zip(map(float, coarse), coarse_scores, strict=True))
++    coarse_index = max(
++        range(len(coarse)), key=lambda index: (coarse_scores[index], -abs(float(coarse[index])))
++    )
++    coarse_angle = float(coarse[coarse_index])
++    refine = _angle_candidates(
++        max(-options.max_abs_rotation_deg, coarse_angle - options.rotation_coarse_step_deg),
++        min(options.max_abs_rotation_deg, coarse_angle + options.rotation_coarse_step_deg),
++        options.rotation_refine_step_deg,
++    )
++    angles = np.unique(np.concatenate((coarse, refine)))
++    if angles.size > options.max_rotation_trials:
++        raise ValueError("rotation search exceeds max_rotation_trials")
++    scores = []
++    for angle in angles:
++        value = float(angle)
++        if value not in score_by_angle:
++            score_by_angle[value] = _rotation_score(sample_x, sample_y, value)[0]
++        scores.append(score_by_angle[value])
++    best_index = max(
++        range(len(angles)), key=lambda index: (scores[index], -abs(float(angles[index])))
++    )
++    best_angle = float(angles[best_index])
++    best_score = scores[best_index]
++    exclusion = max(options.rotation_coarse_step_deg, options.rotation_refine_step_deg * 2.0)
++    alternatives = [
++        score
++        for angle, score in zip(angles, scores, strict=True)
++        if abs(float(angle) - best_angle) >= exclusion
++    ]
++    second_score = max(alternatives, default=0.0)
++    confidence = float(np.clip((best_score - second_score) / max(best_score, 1e-12), 0.0, 1.0))
++    bands = _rotation_row_bands(sample_x, sample_y, best_angle)
++    if bands < 2:
++        return (
++            0.0,
++            0.0,
++            int(angles.size * sample_x.size),
++            ("Insufficient distinct foreground row evidence for rotation estimation.",),
++        )
++    work_units = int(angles.size * sample_x.size)
++    if confidence < options.minimum_confidence:
++        return (
++            0.0,
++            confidence,
++            work_units,
++            ("Rotation estimate rejected because its confidence is below minimum_confidence.",),
++        )
++    return best_angle, confidence, work_units, ()
++
++
++def _alignment_input_mask(image_or_mask: object) -> np.ndarray:
++    if isinstance(image_or_mask, ForegroundEvidence):
++        mask = image_or_mask.mask
++    else:
++        values = (
++            np.asarray(image_or_mask)
++            if isinstance(image_or_mask, (np.ndarray, Image.Image))
++            else None
++        )
++        if values is not None and values.dtype == np.bool_ and values.ndim == 2:
++            mask = values
++        else:
++            mask = foreground_mask(image_or_mask).mask
++    mask = np.asarray(mask, dtype=bool)
++    if mask.ndim != 2 or mask.shape[0] == 0 or mask.shape[1] == 0:
++        raise ValueError("image_or_mask must provide a non-empty 2D foreground mask")
++    return mask
++
++
++def _identity_result(
++    shape: tuple[int, int], options: PageAlignmentOptions, diagnostics: PageAlignmentDiagnostics
++) -> PageAlignmentResult:
++    height, width = shape
++    identity = ProjectiveTransform2D(np.eye(3), np.eye(3))
++    return PageAlignmentResult(
++        identity,
++        (width, height),
++        diagnostics,
++        max_output_pixels=options.max_output_pixels,
++    )
++
++
++def _validate_page_quad(
++    page_quad: tuple[tuple[float, float], ...] | np.ndarray,
++    source_size: tuple[int, int],
++) -> np.ndarray:
++    quad = np.asarray(page_quad, dtype=np.float64)
++    width, height = source_size
++    if quad.shape != (4, 2) or not np.isfinite(quad).all():
++        raise ValueError("page_quad must contain four finite (x, y) points")
++    if np.any(quad[:, 0] < 0.0) or np.any(quad[:, 0] > width - 1):
++        raise ValueError("page_quad points must lie inside the source image")
++    if np.any(quad[:, 1] < 0.0) or np.any(quad[:, 1] > height - 1):
++        raise ValueError("page_quad points must lie inside the source image")
++    edges = np.roll(quad, -1, axis=0) - quad
++    next_edges = np.roll(edges, -1, axis=0)
++    cross_products = edges[:, 0] * next_edges[:, 1] - edges[:, 1] * next_edges[:, 0]
++    if np.any(cross_products <= 1e-8):
++        raise ValueError("page_quad must be a non-degenerate clockwise convex polygon")
++    area = 0.5 * float(
++        np.sum(quad[:, 0] * np.roll(quad[:, 1], -1) - quad[:, 1] * np.roll(quad[:, 0], -1))
++    )
++    if area <= 1.0:
++        raise ValueError("page_quad area must be greater than one pixel")
++    return quad
++
++
++def _normalize_points(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    center = points.mean(axis=0)
++    mean_distance = float(np.linalg.norm(points - center, axis=1).mean())
++    if mean_distance <= 1e-12:
++        raise ValueError("quadrilateral points are degenerate")
++    scale = np.sqrt(2.0) / mean_distance
++    transform = np.array(
++        [[scale, 0.0, -scale * center[0]], [0.0, scale, -scale * center[1]], [0.0, 0.0, 1.0]],
++        dtype=np.float64,
++    )
++    normalized = (points - center) * scale
++    return normalized, transform
++
++
++def _homography_from_points(source: np.ndarray, destination: np.ndarray) -> np.ndarray:
++    normalized_source, source_normalization = _normalize_points(source)
++    normalized_destination, destination_normalization = _normalize_points(destination)
++    rows: list[list[float]] = []
++    for (x, y), (u, v) in zip(normalized_source, normalized_destination, strict=True):
++        rows.append([-x, -y, -1.0, 0.0, 0.0, 0.0, u * x, u * y, u])
++        rows.append([0.0, 0.0, 0.0, -x, -y, -1.0, v * x, v * y, v])
++    design = np.asarray(rows, dtype=np.float64)
++    _, singular_values, right_vectors = np.linalg.svd(design, full_matrices=True)
++    if singular_values[-1] <= singular_values[0] * _MATRIX_TOLERANCE:
++        raise ValueError("page_quad does not define a stable projective transform")
++    normalized_homography = right_vectors[-1].reshape(3, 3)
++    homography = (
++        np.linalg.inv(destination_normalization) @ normalized_homography @ source_normalization
++    )
++    return _canonical_matrix(homography, "source_to_rectified")
++
++
++def _provided_quad_result(
++    page_quad: tuple[tuple[float, float], ...] | np.ndarray,
++    source_shape: tuple[int, int],
++    options: PageAlignmentOptions,
++) -> PageAlignmentResult:
++    height, width = source_shape
++    quad = _validate_page_quad(page_quad, (width, height))
++    edge_lengths = np.linalg.norm(np.roll(quad, -1, axis=0) - quad, axis=1)
++    output_width = int(ceil(float(max(edge_lengths[0], edge_lengths[2])))) + 1
++    output_height = int(ceil(float(max(edge_lengths[1], edge_lengths[3])))) + 1
++    output_size = _output_size((output_width, output_height), options.max_output_pixels)
++    target = np.array(
++        [
++            [0.0, 0.0],
++            [output_width - 1.0, 0.0],
++            [output_width - 1.0, output_height - 1.0],
++            [0.0, output_height - 1.0],
++        ],
++        dtype=np.float64,
++    )
++    matrix = _homography_from_points(quad, target)
++    homogeneous = np.column_stack((quad, np.ones(4, dtype=np.float64))) @ matrix.T
++    denominators = homogeneous[:, 2]
++    if np.any(np.abs(denominators) <= _MATRIX_TOLERANCE) or not (
++        np.all(denominators > 0.0) or np.all(denominators < 0.0)
++    ):
++        raise ValueError("page_quad transform denominator crosses zero over the page")
++    transform = _transform_for_matrix(matrix)
++    source_quad = tuple((float(x), float(y)) for x, y in quad)
++    diagnostics = PageAlignmentDiagnostics(
++        "projective",
++        0.0,
++        0.0,
++        perspective_confidence=1.0,
++        source_quad=source_quad,
++        work_units=1,
++        perspective_mode="provided-quad",
++        perspective_source="provided",
++    )
++    return PageAlignmentResult(
++        transform,
++        output_size,
++        diagnostics,
++        max_output_pixels=options.max_output_pixels,
++    )
++
++
++def estimate_page_alignment(
++    image_or_mask: object,
++    *,
++    options: PageAlignmentOptions | None = None,
++    page_quad: tuple[tuple[float, float], ...] | np.ndarray | None = None,
++) -> PageAlignmentResult:
++    """Estimate one global page transform without changing segmentation APIs."""
++
++    selected_options = options if options is not None else PageAlignmentOptions()
++    if not isinstance(selected_options, PageAlignmentOptions):
++        raise ValueError("options must be PageAlignmentOptions")
++    if selected_options.perspective_mode == "provided-quad":
++        if page_quad is None:
++            raise ValueError("page_quad is required when perspective_mode is 'provided-quad'")
++        mask = _alignment_input_mask(image_or_mask)
++        return _provided_quad_result(page_quad, mask.shape, selected_options)
++    if page_quad is not None:
++        raise ValueError("page_quad requires perspective_mode='provided-quad'")
++
++    if selected_options.perspective_mode == "auto-if-reliable":
++        perspective_warning = (
++            "Automatic perspective detection is unavailable; using rotation-only alignment.",
++        )
++    else:
++        perspective_warning = ()
++
++    mask = _alignment_input_mask(image_or_mask)
++    if not selected_options.estimate_rotation:
++        diagnostics = PageAlignmentDiagnostics(
++            "identity",
++            0.0,
++            0.0,
++            warnings=perspective_warning,
++            perspective_mode=selected_options.perspective_mode,
++        )
++        return _identity_result(mask.shape, selected_options, diagnostics)
++
++    angle, confidence, work_units, warnings = _estimate_rotation(mask, selected_options)
++    if warnings:
++        diagnostics = PageAlignmentDiagnostics(
++            "insufficient-evidence",
++            0.0,
++            confidence,
++            warnings=warnings + perspective_warning,
++            work_units=work_units,
++            perspective_mode=selected_options.perspective_mode,
++        )
++        return _identity_result(mask.shape, selected_options, diagnostics)
++
++    height, width = mask.shape
++    radians = np.deg2rad(angle)
++    cosine = float(np.cos(radians))
++    sine = float(np.sin(radians))
++    center_x = (width - 1) / 2.0
++    center_y = (height - 1) / 2.0
++    rotation = np.array(
++        [
++            [cosine, -sine, center_x - cosine * center_x + sine * center_y],
++            [sine, cosine, center_y - sine * center_x - cosine * center_y],
++            [0.0, 0.0, 1.0],
++        ],
++        dtype=np.float64,
++    )
++    transform, output_size = _fit_transform_to_bounds(
++        rotation, (width, height), selected_options.max_output_pixels
++    )
++    status: AlignmentStatus = "rotation" if abs(angle) > 1e-10 else "identity"
++    diagnostics = PageAlignmentDiagnostics(
++        status,
++        angle,
++        confidence,
++        warnings=perspective_warning,
++        work_units=work_units,
++        perspective_mode=selected_options.perspective_mode,
++    )
++    return PageAlignmentResult(
++        transform,
++        output_size,
++        diagnostics,
++        max_output_pixels=selected_options.max_output_pixels,
++    )
++
++
++def warp_evidence(evidence: ForegroundEvidence, result: PageAlignmentResult) -> ForegroundEvidence:
++    """Warp the foreground mask and continuous decision field into one frame."""
++
++    if not isinstance(evidence, ForegroundEvidence):
++        raise ValueError("evidence must be ForegroundEvidence")
++    if not isinstance(result, PageAlignmentResult):
++        raise ValueError("result must be a PageAlignmentResult")
++    mask = warp_mask(evidence.mask, result)
++    decision = _warp_array(evidence.decision_field, result, nearest=False, fill=-1.0).astype(
++        np.float32
++    )
++    mismatched = (decision >= 0.0) != mask
++    if np.any(mismatched):
++        positive_epsilon = np.nextafter(np.float32(0.0), np.float32(1.0))
++        negative_epsilon = np.nextafter(np.float32(0.0), np.float32(-1.0))
++        decision[mismatched & mask] = positive_epsilon
++        decision[mismatched & ~mask] = negative_epsilon
++    return ForegroundEvidence(
++        mask,
++        decision,
++        evidence.confidence,
++        evidence.method,
++        evidence.warnings,
++        threshold=evidence.threshold,
++    )
+diff --git a/tests/test_alignment_evidence.py b/tests/test_alignment_evidence.py
+new file mode 100644
+index 0000000..488e222
+--- /dev/null
++++ b/tests/test_alignment_evidence.py
+@@ -0,0 +1,72 @@
++from __future__ import annotations
++
++import numpy as np
++from PIL import Image
++
++from rasterregions import ForegroundEvidence, components
++from rasterregions.alignment import (
++    PageAlignmentDiagnostics,
++    PageAlignmentResult,
++    ProjectiveTransform2D,
++    warp_evidence,
++    warp_image,
++    warp_mask,
++)
++
++
++def test_image_mask_and_evidence_share_geometry_and_preserve_decision_metadata() -> None:
++    height, width = 6, 8
++    xx = np.broadcast_to(np.arange(width, dtype=np.float32), (height, width))
++    decision = xx - 3.25
++    mask = decision >= 0.0
++    evidence = ForegroundEvidence(
++        mask,
++        decision,
++        confidence=0.8,
++        method="grayscale",
++        warnings=("source evidence",),
++        threshold=12.0,
++    )
++    matrix = np.array([[1.0, 0.0, 0.5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
++    transform = ProjectiveTransform2D(matrix, np.linalg.inv(matrix))
++    result = PageAlignmentResult(
++        transform,
++        (width, height),
++        PageAlignmentDiagnostics("projective", 0.0, 0.0),
++    )
++    image = np.broadcast_to((xx * 10).astype(np.uint8), (height, width)).copy()
++
++    warped_image = warp_image(Image.fromarray(image), result)
++    warped_mask = warp_mask(mask, result)
++    warped_evidence = warp_evidence(evidence, result)
++
++    assert warped_image.size == result.output_size
++    assert warped_mask.shape == warped_evidence.mask.shape == (height, width)
++    assert warped_evidence.decision_field.shape == warped_evidence.mask.shape
++    assert np.array_equal(warped_mask, warped_evidence.mask)
++    assert np.array_equal(warped_evidence.mask, warped_evidence.decision_field >= 0.0)
++    assert np.isfinite(warped_evidence.decision_field).all()
++    assert warped_evidence.decision_field[2, 4] == np.float32(0.25)
++    assert warped_evidence.confidence == evidence.confidence
++    assert warped_evidence.method == evidence.method
++    assert warped_evidence.warnings == evidence.warnings
++    assert warped_evidence.threshold == evidence.threshold
++    assert not warped_evidence.mask.flags.writeable
++    assert not warped_evidence.decision_field.flags.writeable
++    assert len(components(warped_evidence.mask)) == 1
++
++
++def test_identity_warp_preserves_continuous_evidence_values() -> None:
++    decision = np.array([[-1.0, -0.2, 0.0], [0.1, 0.8, 1.2]], dtype=np.float32)
++    evidence = ForegroundEvidence(decision >= 0.0, decision, 1.0, "dark")
++    identity = np.eye(3)
++    result = PageAlignmentResult(
++        ProjectiveTransform2D(identity, identity),
++        (3, 2),
++        PageAlignmentDiagnostics("identity", 0.0, 1.0),
++    )
++
++    warped = warp_evidence(evidence, result)
++
++    assert np.array_equal(warped.decision_field, decision)
++    assert np.array_equal(warped.mask, evidence.mask)
+diff --git a/tests/test_alignment_perspective.py b/tests/test_alignment_perspective.py
+new file mode 100644
+index 0000000..d7c7d8d
+--- /dev/null
++++ b/tests/test_alignment_perspective.py
+@@ -0,0 +1,111 @@
++from __future__ import annotations
++
++import numpy as np
++import pytest
++from PIL import Image, ImageDraw
++
++from rasterregions.alignment import (
++    PageAlignmentDiagnostics,
++    PageAlignmentOptions,
++    PageAlignmentResult,
++    ProjectiveTransform2D,
++    estimate_page_alignment,
++    transform_points,
++    warp_mask,
++)
++
++
++def _quad() -> np.ndarray:
++    return np.array([[30.0, 20.0], [185.0, 32.0], [175.0, 150.0], [20.0, 140.0]])
++
++
++def _target_mask(size: tuple[int, int]) -> np.ndarray:
++    image = Image.new("1", size, 0)
++    draw = ImageDraw.Draw(image)
++    for y in (18, size[1] // 2, size[1] - 20):
++        draw.line((12, y, size[0] - 13, y), fill=1, width=3)
++    return np.asarray(image, dtype=bool).copy()
++
++
++def _source_mask_from_target(target: np.ndarray, alignment) -> np.ndarray:
++    source_width, source_height = 220, 180
++    source_to_target = alignment.transform.source_to_rectified
++    target_to_source = alignment.transform.rectified_to_source
++    generation_transform = ProjectiveTransform2D(target_to_source, source_to_target)
++    generation = PageAlignmentResult(
++        generation_transform,
++        (source_width, source_height),
++        PageAlignmentDiagnostics("projective", 0.0, 0.0, perspective_confidence=1.0),
++    )
++    return warp_mask(target, generation)
++
++
++def _row_band_count(mask: np.ndarray) -> int:
++    projection = mask.sum(axis=1)
++    active = projection >= max(2, int(projection.max(initial=0) * 0.5))
++    transitions = np.diff(np.pad(active.astype(np.int8), (1, 1)))
++    return int(np.count_nonzero(transitions == 1))
++
++
++def test_provided_quad_rectifies_rows_and_preserves_coordinate_provenance() -> None:
++    quad = _quad()
++    options = PageAlignmentOptions(estimate_rotation=False, perspective_mode="provided-quad")
++    alignment = estimate_page_alignment(
++        np.zeros((180, 220), dtype=bool), options=options, page_quad=quad
++    )
++    target = _target_mask(alignment.output_size)
++    source = _source_mask_from_target(target, alignment)
++
++    result = estimate_page_alignment(source, options=options, page_quad=quad)
++    rectified = warp_mask(source, result)
++    mapped_corners = transform_points(quad, result.transform)
++    width, height = result.output_size
++    expected = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
++
++    assert result.diagnostics.status == "projective"
++    assert result.diagnostics.perspective_source == "provided"
++    assert result.diagnostics.perspective_confidence == 1.0
++    assert result.diagnostics.source_quad == tuple(map(tuple, quad))
++    assert np.allclose(mapped_corners, expected, atol=1e-7)
++    assert result.output_size == alignment.output_size
++    assert _row_band_count(rectified) == 3
++    assert np.allclose(
++        transform_points(mapped_corners, result.transform, inverse=True), quad, atol=1e-9
++    )
++
++
++def test_provided_quad_requires_explicit_mode_and_valid_ordered_geometry() -> None:
++    mask = np.zeros((180, 220), dtype=bool)
++    options = PageAlignmentOptions(estimate_rotation=False, perspective_mode="provided-quad")
++    with pytest.raises(ValueError, match="page_quad is required"):
++        estimate_page_alignment(mask, options=options)
++    with pytest.raises(ValueError, match="perspective_mode"):
++        estimate_page_alignment(mask, page_quad=_quad())
++    with pytest.raises(ValueError, match="clockwise convex"):
++        estimate_page_alignment(mask, options=options, page_quad=_quad()[[0, 2, 1, 3]])
++    with pytest.raises(ValueError, match="clockwise convex"):
++        estimate_page_alignment(mask, options=options, page_quad=_quad()[::-1])
++    with pytest.raises(ValueError, match="inside the source image"):
++        estimate_page_alignment(
++            mask,
++            options=options,
++            page_quad=np.array([[-1.0, 1.0], [180.0, 1.0], [180.0, 140.0], [1.0, 140.0]]),
++        )
++
++
++def test_provided_quad_output_obeys_pixel_limit() -> None:
++    options = PageAlignmentOptions(
++        estimate_rotation=False,
++        perspective_mode="provided-quad",
++        max_output_pixels=100,
++    )
++    with pytest.raises(ValueError, match="max_output_pixels"):
++        estimate_page_alignment(
++            np.zeros((180, 220), dtype=bool), options=options, page_quad=_quad()
++        )
++
++
++def test_auto_perspective_requires_no_quad_argument() -> None:
++    options = PageAlignmentOptions(estimate_rotation=False, perspective_mode="auto-if-reliable")
++    with pytest.raises(ValueError, match="requires perspective_mode"):
++        estimate_page_alignment(np.zeros((20, 30), dtype=bool), options=options, page_quad=_quad())
+diff --git a/tests/test_alignment_rotation.py b/tests/test_alignment_rotation.py
+new file mode 100644
+index 0000000..8979065
+--- /dev/null
++++ b/tests/test_alignment_rotation.py
+@@ -0,0 +1,119 @@
++from __future__ import annotations
++
++import numpy as np
++import pytest
++from PIL import Image, ImageDraw
++
++from rasterregions.alignment import (
++    PageAlignmentOptions,
++    estimate_page_alignment,
++    warp_mask,
++)
++
++
++def _row_mask(angle_deg: float, *, noise: int = 0) -> np.ndarray:
++    width, height = 220, 150
++    image = Image.new("1", (width, height), 0)
++    draw = ImageDraw.Draw(image)
++    slope = np.tan(np.deg2rad(angle_deg))
++    for baseline in (30, 65, 100):
++        x0, x1 = 18, width - 19
++        y0 = round(baseline + slope * (x0 - width / 2))
++        y1 = round(baseline + slope * (x1 - width / 2))
++        draw.line((x0, y0, x1, y1), fill=1, width=3)
++    mask = np.asarray(image, dtype=bool).copy()
++    mask[22:24, 32:34] = True
++    mask[111:113, 187:189] = True
++    if noise:
++        rng = np.random.default_rng(1234)
++        ys = rng.integers(0, height, size=noise)
++        xs = rng.integers(0, width, size=noise)
++        mask[ys, xs] = True
++    return mask
++
++
++def _row_concentration(mask: np.ndarray) -> float:
++    projection = mask.sum(axis=1).astype(np.float64)
++    return float(np.dot(projection, projection) / max(1, int(mask.sum())) ** 2)
++
++
++@pytest.mark.parametrize("source_angle", [7.0, -7.0, 2.0, -2.0])
++def test_estimates_and_rectifies_global_row_rotation(source_angle: float) -> None:
++    mask = _row_mask(source_angle, noise=80)
++
++    result = estimate_page_alignment(mask)
++    rectified = warp_mask(mask, result)
++
++    assert result.diagnostics.status in {"rotation", "identity"}
++    assert result.diagnostics.rotation_deg == pytest.approx(-source_angle, abs=0.8)
++    assert result.diagnostics.rotation_confidence >= 0.05
++    assert 0 < result.diagnostics.work_units <= 256 * 250_000
++    assert _row_concentration(rectified) > _row_concentration(mask)
++    assert result.output_size[0] * result.output_size[1] <= 40_000_000
++
++
++def test_rotation_estimation_is_deterministic_and_accepts_foreground_images() -> None:
++    mask = _row_mask(5.0)
++    first = estimate_page_alignment(mask)
++    second = estimate_page_alignment(mask)
++    image = np.where(mask, 0, 255).astype(np.uint8)
++    from_image = estimate_page_alignment(image)
++
++    assert first.diagnostics == second.diagnostics
++    assert np.array_equal(first.transform.source_to_rectified, second.transform.source_to_rectified)
++    assert from_image.diagnostics.rotation_deg == pytest.approx(-5.0, abs=0.8)
++
++
++def test_blank_and_single_blob_inputs_return_identity_with_insufficient_evidence() -> None:
++    blank = np.zeros((80, 120), dtype=bool)
++    blob = np.zeros_like(blank)
++    blob[30:42, 40:55] = True
++
++    for mask in (blank, blob):
++        result = estimate_page_alignment(mask)
++        assert result.diagnostics.status == "insufficient-evidence"
++        assert result.diagnostics.rotation_deg == 0.0
++        assert np.array_equal(result.transform.source_to_rectified, np.eye(3))
++        assert result.output_size == (120, 80)
++        assert result.diagnostics.warnings
++
++
++def test_rotation_search_and_output_dimensions_are_bounded() -> None:
++    mask = _row_mask(7.0)
++    with pytest.raises(ValueError, match="max_rotation_trials"):
++        estimate_page_alignment(mask, options=PageAlignmentOptions(max_rotation_trials=5))
++    with pytest.raises(ValueError, match="max_output_pixels"):
++        estimate_page_alignment(mask, options=PageAlignmentOptions(max_output_pixels=100))
++
++
++def test_tiny_rotation_steps_are_rejected_before_search_allocation() -> None:
++    with pytest.raises(ValueError, match="max_rotation_trials"):
++        PageAlignmentOptions(
++            rotation_coarse_step_deg=1e-12,
++            rotation_refine_step_deg=1e-12,
++        )
++
++
++def test_rotation_sampling_respects_limit_for_extreme_aspect_ratio() -> None:
++    mask = np.ones((1, 100_000), dtype=bool)
++    options = PageAlignmentOptions(max_rotation_samples=100)
++
++    result = estimate_page_alignment(mask, options=options)
++
++    assert result.diagnostics.status == "insufficient-evidence"
++    assert result.diagnostics.work_units <= (
++        options.max_rotation_trials * options.max_rotation_samples
++    )
++
++
++def test_auto_perspective_mode_reports_rotation_only_fallback() -> None:
++    result = estimate_page_alignment(
++        _row_mask(0.0), options=PageAlignmentOptions(perspective_mode="auto-if-reliable")
++    )
++
++    assert result.diagnostics.perspective_mode == "auto-if-reliable"
++    assert result.diagnostics.perspective_source == "none"
++    assert any(
++        "Automatic perspective detection is unavailable" in warning
++        for warning in result.diagnostics.warnings
++    )
+diff --git a/tests/test_alignment_transform.py b/tests/test_alignment_transform.py
+new file mode 100644
+index 0000000..b30f78c
+--- /dev/null
++++ b/tests/test_alignment_transform.py
+@@ -0,0 +1,113 @@
++from __future__ import annotations
++
++import numpy as np
++import pytest
++from PIL import Image
++
++from rasterregions.alignment import (
++    PageAlignmentDiagnostics,
++    PageAlignmentOptions,
++    PageAlignmentResult,
++    ProjectiveTransform2D,
++    _fit_transform_to_bounds,
++    transform_points,
++    warp_image,
++    warp_mask,
++)
++
++
++def _result(
++    transform: ProjectiveTransform2D | None = None,
++    output_size: tuple[int, int] = (8, 6),
++    *,
++    max_output_pixels: int = 40_000_000,
++) -> PageAlignmentResult:
++    identity = np.eye(3, dtype=np.float64)
++    return PageAlignmentResult(
++        transform or ProjectiveTransform2D(identity, identity),
++        output_size,
++        PageAlignmentDiagnostics("identity", 0.0, 1.0),
++        max_output_pixels=max_output_pixels,
++    )
++
++
++def test_identity_and_translation_point_mapping_round_trip() -> None:
++    points = np.array([[0.0, 0.0], [3.5, 2.0], [7.0, 5.0]])
++    identity = ProjectiveTransform2D(np.eye(3), np.eye(3))
++    assert np.array_equal(transform_points(points, identity), points)
++
++    matrix = np.array([[1.0, 0.0, 4.0], [0.0, 1.0, -3.0], [0.0, 0.0, 1.0]])
++    translated = ProjectiveTransform2D(matrix, np.linalg.inv(matrix))
++    mapped = transform_points(points, translated)
++    assert np.allclose(mapped, points + [4.0, -3.0])
++    assert np.allclose(transform_points(mapped, translated, inverse=True), points)
++
++
++def test_known_projective_transform_maps_points_and_round_trips() -> None:
++    matrix = np.array([[1.1, 0.03, 5.0], [-0.02, 0.95, 2.0], [0.001, -0.002, 1.0]])
++    transform = ProjectiveTransform2D(matrix, np.linalg.inv(matrix))
++    points = np.array([[0.0, 0.0], [20.0, 5.0], [42.0, 31.0]])
++
++    rectified = transform_points(points, transform)
++
++    assert np.allclose(transform_points(rectified, transform, inverse=True), points, atol=1e-10)
++    assert not transform.source_to_rectified.flags.writeable
++    assert not transform.rectified_to_source.flags.writeable
++
++
++def test_transform_rejects_invalid_and_inconsistent_matrices() -> None:
++    identity = np.eye(3)
++    with pytest.raises(ValueError, match="finite"):
++        ProjectiveTransform2D(np.full((3, 3), np.nan), identity)
++    with pytest.raises(ValueError, match="nonsingular"):
++        ProjectiveTransform2D(np.zeros((3, 3)), identity)
++    with pytest.raises(ValueError, match="inverses"):
++        ProjectiveTransform2D(identity, np.diag([1.0, 1.0, 2.0]))
++
++
++def test_transform_points_rejects_nonfinite_denominator() -> None:
++    matrix = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
++    transform = ProjectiveTransform2D(matrix, np.linalg.inv(matrix))
++    with pytest.raises(ValueError, match="denominator"):
++        transform_points([[-1.0, 3.0]], transform)
++
++
++def test_output_bounds_fit_identity_and_enforce_pixel_limit() -> None:
++    transform, size = _fit_transform_to_bounds(np.eye(3), (8, 6), 48)
++    assert size == (8, 6)
++    assert np.allclose(transform_points([[0.0, 0.0], [7.0, 5.0]], transform), [[0, 0], [7, 5]])
++    with pytest.raises(ValueError, match="max_output_pixels"):
++        _fit_transform_to_bounds(np.eye(3), (8, 6), 47)
++    with pytest.raises(ValueError, match="max_output_pixels"):
++        _result(output_size=(8, 6), max_output_pixels=47)
++
++
++def test_warp_image_and_mask_identity_preserve_pixels() -> None:
++    pixels = np.arange(48, dtype=np.uint8).reshape(6, 8)
++    image = Image.fromarray(pixels)
++    mask = pixels % 3 == 0
++    result = _result()
++
++    warped_image = warp_image(image, result)
++    warped_mask = warp_mask(mask, result)
++
++    assert warped_image.size == (8, 6)
++    assert np.array_equal(np.asarray(warped_image), pixels)
++    assert np.array_equal(warped_mask, mask)
++
++
++def test_identity_warp_processes_output_in_bounded_chunks() -> None:
++    pixels = np.arange(300_000, dtype=np.uint8).reshape(500, 600)
++    image = Image.fromarray(pixels)
++
++    warped = warp_image(image, _result(output_size=(600, 500)))
++
++    assert np.array_equal(np.asarray(warped), pixels)
++
++
++def test_options_validate_search_and_allocation_bounds() -> None:
++    assert PageAlignmentOptions().max_output_pixels == 40_000_000
++    with pytest.raises(ValueError, match="refine_step"):
++        PageAlignmentOptions(rotation_coarse_step_deg=0.5, rotation_refine_step_deg=1.0)
++    with pytest.raises(ValueError, match="max_output_pixels"):
++        PageAlignmentOptions(max_output_pixels=0)

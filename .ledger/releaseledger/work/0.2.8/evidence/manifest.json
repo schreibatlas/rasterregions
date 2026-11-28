@@ -1,0 +1,31 @@
+{
+  "candidate_count": 1,
+  "candidates": [
+    {
+      "additions": 1335,
+      "deletions": 0,
+      "patch_file": "56e7c24.patch",
+      "patch_sha256": "e38befe4e25d005b7c8727015a80e505b2dbc957d65bf03520f84a4a424d3e1e",
+      "paths": [
+        "docs/page-alignment.md",
+        "rasterregions/__init__.py",
+        "rasterregions/alignment.py",
+        "tests/test_alignment_evidence.py",
+        "tests/test_alignment_perspective.py",
+        "tests/test_alignment_rotation.py",
+        "tests/test_alignment_transform.py"
+      ],
+      "sha": "56e7c240ba6ee1de3d85485140c25a4be93484aa",
+      "short_sha": "56e7c24",
+      "source_ref": "git:56e7c240ba6ee1de3d85485140c25a4be93484aa"
+    }
+  ],
+  "git_base_ref": "25823d2159c9cbde22b2224d6626123d184c8a52",
+  "git_base_sha": "25823d2159c9cbde22b2224d6626123d184c8a52",
+  "git_head_ref": "56e7c240ba6ee1de3d85485140c25a4be93484aa",
+  "git_head_sha": "56e7c240ba6ee1de3d85485140c25a4be93484aa",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "0.2.8",
+  "schema_version": 1
+}
