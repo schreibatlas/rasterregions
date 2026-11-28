@@ -62,9 +62,7 @@ The quadrilateral must be finite, inside the source raster, non-degenerate, conv
 from rasterregions import transform_points
 
 rectified_points = transform_points(source_points, alignment.transform)
-source_points_again = transform_points(
-    rectified_points, alignment.transform, inverse=True
-)
+source_points_again = transform_points(rectified_points, alignment.transform, inverse=True)
 ```
 
 Both matrices are finite, nonsingular, read-only, and checked as inverse mappings. Point transforms reject near-zero projective denominators and non-finite results. Rectified region boxes remain axis-aligned in the rectified frame; map their coordinates back through `alignment.transform` when source-image provenance is needed.
