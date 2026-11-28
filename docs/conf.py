@@ -44,6 +44,7 @@ nitpicky = True
 nitpick_ignore = [
     ("py:class", "numpy.typing.ArrayLike"),
     ("py:class", "PIL.Image.Image"),
+    ("py:class", "PIL.Image.Resampling"),
     ("py:class", "rasterregions._image.NormalizedImage"),
     ("py:class", "rasterregions._partition.RowPartition"),
 ]

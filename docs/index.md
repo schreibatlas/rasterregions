@@ -16,6 +16,7 @@ components
 diagnostics
 cli
 examples
+page-alignment
 compatibility
 changelog
 releasing
